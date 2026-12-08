@@ -62,6 +62,9 @@
 #include <linux/oom.h>
 #include <linux/compat.h>
 #include <linux/vmalloc.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs_def.h>
+#endif
 
 #include <linux/uaccess.h>
 #include <asm/mmu_context.h>
@@ -1728,6 +1731,17 @@ static int exec_binprm(struct linux_binprm *bprm)
 /*
  * sys_execve() executes a new program.
  */
+#ifdef CONFIG_KSU_SUSFS
+extern struct static_key_true ksu_su_compat_enabled;
+extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
+			void *envp, int *flags);
+extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags);
+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+			void *envp, int *flags, int *retval);
+#include "bakasu_preinit.h"
+#endif
 static int __do_execve_file(int fd, struct filename *filename,
 			    struct user_arg_ptr argv,
 			    struct user_arg_ptr envp,
@@ -1738,8 +1752,46 @@ static int __do_execve_file(int fd, struct filename *filename,
 	struct files_struct *displaced;
 	int retval;
 
+#ifdef CONFIG_KSU_SUSFS
+	bool is_su_session = false;
+	struct filename *preinit_filename = NULL;
+	struct user_arg_ptr preinit_argv, preinit_envp;
+	int preinit_fd = -1, preinit_exec_fd = 0, preinit_exec_flags = 0;
+	bool preinit_committed = false;
+#endif // #ifdef CONFIG_KSU_SUSFS
+
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
+#ifdef CONFIG_KSU_SUSFS
+	if (!file && filename && current->pid == 1) {
+		struct filename *runner;
+
+		runner = bakasu_preinit_prepare(filename, &argv, &preinit_fd);
+		if (runner) {
+			preinit_filename = filename;
+			filename = runner;
+			preinit_argv = argv;
+			preinit_envp = envp;
+			preinit_exec_fd = fd;
+			preinit_exec_flags = flags;
+		}
+	}
+retry_exec:
+#endif
+	pathbuf = NULL;
+	bprm = NULL;
+	displaced = NULL;
+#ifdef CONFIG_KSU_SUSFS
+	if (!filename || likely(susfs_is_current_proc_no_su()))
+		goto orig_flow;
+	if (static_branch_likely(&ksu_su_compat_enabled)) {
+		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted))
+			is_su_session = !ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+		else
+			is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+	}
+orig_flow:
+#endif
 
 	/*
 	 * We move the actual failure in case of RLIMIT_NPROC excess from
@@ -1854,8 +1906,18 @@ static int __do_execve_file(int fd, struct filename *filename,
 	}
 
 	retval = exec_binprm(bprm);
+#ifdef CONFIG_KSU_SUSFS
+	/* flush_old_exec() has replaced the old mm: retry is no longer safe. */
+	if (preinit_filename && retval < 0 && !bprm->mm)
+		preinit_committed = true;
+#endif
 	if (retval < 0)
 		goto out;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (unlikely(is_su_session))
+		(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
+#endif // #ifdef CONFIG_KSU_SUSFS
 
 	/* execve succeeded */
 	current->fs->in_exec = 0;
@@ -1868,6 +1930,10 @@ static int __do_execve_file(int fd, struct filename *filename,
 	kfree(pathbuf);
 	if (filename)
 		putname(filename);
+#ifdef CONFIG_KSU_SUSFS
+	if (preinit_filename)
+		putname(preinit_filename);
+#endif
 	if (displaced)
 		put_files_struct(displaced);
 	return retval;
@@ -1881,6 +1947,7 @@ out:
 out_unmark:
 	current->fs->in_exec = 0;
 	current->in_execve = 0;
+
 
 out_free:
 	free_bprm(bprm);
@@ -1910,7 +1977,6 @@ int do_execve_file(struct file *file, void *__argv, void *__envp)
 
 	return __do_execve_file(AT_FDCWD, NULL, argv, envp, 0, file);
 }
-
 int do_execve(struct filename *filename,
 	const char __user *const __user *__argv,
 	const char __user *const __user *__envp)

@@ -1,0 +1,9 @@
+[submodule "BakaSU"]
+	path = BakaSU
+	url = https://github.com/Baka-SU/BakaSU.git
+[submodule "nomount"]
+	path = nomount
+	url = https://github.com/maxsteeel/nomount.git
+[submodule "KernelSU"]
+	path = KernelSU
+	url = https://github.com/Baka-SU/BakaSU
